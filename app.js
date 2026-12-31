@@ -31,4 +31,76 @@ function closeCompose(){modal.classList.remove("open");modal.setAttribute("aria-
 document.getElementById("composeBtn").addEventListener("click",()=>openCompose());document.getElementById("closeCompose").addEventListener("click",closeCompose);modal.addEventListener("click",e=>{if(e.target===modal)closeCompose();});
 document.getElementById("composeForm").addEventListener("submit",e=>{e.preventDefault();let to=document.getElementById("toInput").value,subject=document.getElementById("subjectInput").value,body=document.getElementById("bodyInput").value;mailItems.unshift({id:Math.max(...mailItems.map(m=>m.id))+1,name:to,email:to,initials:to.slice(0,2).toUpperCase(),avatar:"av-purple",subject,preview:body.slice(0,75),time:"Сейчас",date:"Сегодня, сейчас",unread:false,starred:false,sent:true,tags:["Отправлено"],body});closeCompose();folder("sent");selectedId=mailItems[0].id;renderDetail();toast("Письмо добавлено в «Отправленные» (демо)");});
 document.getElementById("mobileMenu").addEventListener("click",()=>document.getElementById("sidebar").classList.toggle("open"));document.getElementById("profileBtn").addEventListener("click",()=>toast("Профиль @konstantin"));
-document.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();document.getElementById("searchInput").focus();}if(e.key==="Escape")closeCompose();});renderList();
+document.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==="k"){e.preventDefault();document.getElementById("searchInput").focus();}if(e.key==="Escape")closeCompose();});
+
+// Live inbox sync: asks the Umnik backend for new messages every 1–5 seconds.
+// This is a real backend contract, not a fake local message generator.
+let inboxCursor = new Date().toISOString();
+let inboxSyncStopped = false;
+let inboxSyncTimer = null;
+const INBOX_SYNC_MIN_MS = 1000;
+const INBOX_SYNC_MAX_MS = 5000;
+
+function normalizeIncomingMessage(raw) {
+  if (!raw || raw.id == null || !raw.from_email || !raw.subject) return null;
+  const sender = raw.from_name || raw.from_email;
+  const initials = sender.trim().split(/\s+/).slice(0, 2).map(part => part[0] || "").join("").toUpperCase() || "U";
+  const receivedAt = raw.received_at ? new Date(raw.received_at) : new Date();
+  return {
+    id: String(raw.id), name: sender, email: raw.from_email, initials, avatar: "av-purple",
+    subject: raw.subject, preview: raw.preview || String(raw.body || "").slice(0, 90),
+    time: receivedAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+    date: receivedAt.toLocaleString("ru-RU"), unread: true, starred: false, tags: ["Новое"],
+    body: raw.body || "", receivedAt: receivedAt.toISOString()
+  };
+}
+
+async function syncIncomingMail() {
+  if (inboxSyncStopped) return;
+  if (document.hidden) return scheduleInboxSync();
+  try {
+    const response = await fetch("/api/mail/inbox?after=" + encodeURIComponent(inboxCursor), {
+      method: "GET", credentials: "same-origin",
+      headers: { "Accept": "application/json" }, cache: "no-store"
+    });
+    if (response.status === 401) {
+      inboxSyncStopped = true;
+      toast("Войдите в Umnik, чтобы получать письма");
+      return;
+    }
+    if (!response.ok) throw new Error("Inbox sync failed: " + response.status);
+    const payload = await response.json();
+    const incoming = Array.isArray(payload.messages) ? payload.messages : [];
+    let added = 0;
+    for (const raw of incoming) {
+      const message = normalizeIncomingMessage(raw);
+      if (!message || mailItems.some(existing => String(existing.id) === message.id)) continue;
+      mailItems.unshift(message);
+      added++;
+      if (message.receivedAt > inboxCursor) inboxCursor = message.receivedAt;
+    }
+    if (payload.next_cursor) inboxCursor = payload.next_cursor;
+    if (added) {
+      renderList();
+      toast(added === 1 ? "Пришло новое письмо" : "Новых писем: " + added);
+    }
+  } catch (error) {
+    console.debug("Umnik inbox sync unavailable; retrying.", error);
+  }
+  scheduleInboxSync();
+}
+
+function scheduleInboxSync() {
+  if (inboxSyncStopped) return;
+  clearTimeout(inboxSyncTimer);
+  const delay = INBOX_SYNC_MIN_MS + Math.floor(Math.random() * (INBOX_SYNC_MAX_MS - INBOX_SYNC_MIN_MS + 1));
+  inboxSyncTimer = setTimeout(syncIncomingMail, delay);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !inboxSyncStopped) {
+    clearTimeout(inboxSyncTimer);
+    syncIncomingMail();
+  }
+});
+scheduleInboxSync();
